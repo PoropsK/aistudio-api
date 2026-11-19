@@ -1,72 +1,182 @@
-name: Docker
+# PoropsK fork：定期建置公開 upstream，發佈到自己的 GHCR。
+# 建置來源由 UPSTREAM_REPOSITORY 決定，不需要先同步 fork。
+name: Build aistudio image
 
 on:
   schedule:
-    - cron: "0 0 * * *"
+    # UTC；台灣時間 03:17、09:17、15:17、21:17，GitHub 可能延遲執行。
+    - cron: '17 1,7,13,19 * * *'
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: '即使相同 upstream SHA 已成功發佈，仍重新建置'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: aistudio-image-publisher
+  cancel-in-progress: false
 
 env:
-  DOCKERHUB_REPO: bedrockblock/aistudio-api
-  GHCR_REPO: ghcr.io/${{ github.repository }}
+  UPSTREAM_REPOSITORY: DeconstructedCube/aistudio-api
+  UPSTREAM_BRANCH: master
+  IMAGE_NAME: aistudio-api
 
 jobs:
-  docker:
-    name: Build and Push Docker Image
+  build:
+    # 僅允許從預設分支執行，避免另一分支覆寫 latest。
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: 解析 upstream SHA 與映像名稱
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(gh api "repos/$UPSTREAM_REPOSITORY/commits/$UPSTREAM_BRANCH" --jq .sha)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-$sha" >> "$GITHUB_OUTPUT"
+          echo "build_tag=build-$sha-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf '來源：%s @ %s\n映像：%s\n' "$UPSTREAM_REPOSITORY" "$sha" "$image" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: 設定 Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ${{ env.GHCR_REPO }}
-            ${{ env.DOCKERHUB_REPO }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref_name == 'main' || github.ref_name == 'master' }}
-
-      - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+      - name: 登入自己的 GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: 檢查此 SHA 是否已成功發佈
+        id: existing
+        shell: bash
+        env:
+          IMAGE: ${{ steps.source.outputs.image }}
+          TAG: ${{ steps.source.outputs.tag }}
+          FORCE: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          if [[ "$FORCE" != true ]] && docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+            echo '此 SHA 已成功發佈；略過建置。' >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Registry 查詢失敗也會嘗試建置；只有後續測試通過才更新 latest。
+            echo 'skip=false' >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+      - name: 取出固定 upstream commit
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          context: .
-          file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64,linux/arm64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: ${{ steps.source.outputs.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: 覆寫映像的存活檢查
+        if: steps.existing.outputs.skip != 'true'
+        shell: bash
+        run: |
+          # 保留 API 認證；/health 只驗證應用存活，不代表 Google 推論成功。
+          printf '\nHEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1\n' >> source/Dockerfile
+          # 在相同 Linux builder 與工具鏈內執行原生測試，不改動正式 runtime stage。
+          cp source/Dockerfile source/Dockerfile.ci
+          printf '\nFROM signer-builder AS signer-tests\nRUN ./build.sh --test\n' >> source/Dockerfile.ci
+
+      - name: 驗證 Linux 原生 signer 單元測試
+        if: steps.existing.outputs.skip != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/Dockerfile.ci
+          target: signer-tests
+          platforms: linux/amd64
+          outputs: type=cacheonly
+          push: false
+          cache-from: |
+            type=gha,scope=aistudio-signer-tests
+            type=gha,scope=aistudio-amd64
+          cache-to: type=gha,mode=max,scope=aistudio-signer-tests
+
+      - name: 建置 amd64 測試映像
+        if: steps.existing.outputs.skip != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: source
+          file: source/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.source.outputs.image }}:${{ steps.source.outputs.build_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+            io.unraid-maintenance.upstream=https://github.com/${{ env.UPSTREAM_REPOSITORY }}
+            io.unraid-maintenance.healthcheck=public-health-v1
+          cache-from: |
+            type=gha,scope=aistudio-amd64
+            type=gha,scope=aistudio-signer-tests
+          cache-to: type=gha,mode=max,scope=aistudio-amd64
+
+      - name: 驗證應用與本地 signer IPC
+        if: steps.existing.outputs.skip != 'true'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.source.outputs.image }}
+          BUILD_TAG: ${{ steps.source.outputs.build_tag }}
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f aistudio-smoke >/dev/null 2>&1 || true' EXIT
+          docker run -d --name aistudio-smoke --network none \
+            --tmpfs /app/data:rw,size=64m "$IMAGE:$BUILD_TAG"
+          for attempt in $(seq 1 60); do
+            if [[ "$(docker inspect -f '{{.State.Running}}' aistudio-smoke)" != true ]]; then
+              docker logs --tail 100 aistudio-smoke
+              exit 1
+            fi
+            if docker exec aistudio-smoke sh -c \
+              'curl -fsS --max-time 3 http://127.0.0.1:8080/health >/dev/null' 2>/dev/null; then
+              # 新版 signer 使用 stdio NDJSON IPC，不再監聽 8081。
+              printf '{"id":1,"method":"health"}\n' | timeout 15s docker exec -i aistudio-smoke /app/waa-signer/bin/waa-signer | jq -e -s 'any(.[]; .id == 1 and .ok == true and .engine == "spidermonkey-152")' >/dev/null
+              # CI 沒有管理密碼；確認應用本身也已啟動其 signer 子程序。
+              docker exec aistudio-smoke curl -fsS --max-time 3 http://127.0.0.1:8080/config | jq -e '.signer_mode == "local_ipc" and .signer_ready == true and .signer_running == true' >/dev/null
+              echo '應用、本地 signer IPC 及應用子程序狀態通過；未驗證 Google 帳號與推論。' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs --tail 100 aistudio-smoke
+          exit 1
+
+      - name: 發佈測試通過的映像
+        if: steps.existing.outputs.skip != 'true'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.source.outputs.image }}
+          BUILD_TAG: ${{ steps.source.outputs.build_tag }}
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE:$BUILD_TAG"
+          docker tag "$IMAGE:$BUILD_TAG" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
+          # 最後才發佈 SHA 成功標記，latest push 失敗時下輪仍會重試。
+          docker tag "$IMAGE:$BUILD_TAG" "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG"
+          digest="$(docker buildx imagetools inspect "$IMAGE:$BUILD_TAG" --format '{{.Manifest.Digest}}')"
+          printf '已發佈：`%s:%s`\n固定參照：`%s@%s`\n' \
+            "$IMAGE" "$BUILD_TAG" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

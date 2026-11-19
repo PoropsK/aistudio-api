@@ -1,5 +1,7 @@
 # aistudio-api
 
+> PoropsK fork 的 Docker 自動建置與首次啟用方式，請見 [Docker 自動建置說明](docs/2026-11-19-Docker自動建置/README.md)。映像來源為公開 upstream，成品發佈至自己的 GHCR。
+
 <p align="center">
   <a href="https://github.com/DeconstructedCube/aistudio-api"><img src="https://img.shields.io/badge/API-Gemini%20v1beta-4285F4?style=flat-square&logo=google" alt="Gemini API"></a>
   <a href="https://hub.docker.com/r/bedrockblock/aistudio-api"><img src="https://img.shields.io/badge/Docker-bedrockblock%2Faistudio--api-2496ED?style=flat-square&logo=docker" alt="Docker Hub"></a>
