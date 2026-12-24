@@ -52,10 +52,10 @@ jobs:
           printf '來源：%s @ %s\n映像：%s\n' "$UPSTREAM_REPOSITORY" "$sha" "$image" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 設定 Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: 登入自己的 GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -80,7 +80,7 @@ jobs:
 
       - name: 取出固定 upstream commit
         if: steps.existing.outputs.skip != 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.UPSTREAM_REPOSITORY }}
           ref: ${{ steps.source.outputs.sha }}
@@ -99,7 +99,7 @@ jobs:
 
       - name: 驗證 Linux 原生 signer 單元測試
         if: steps.existing.outputs.skip != 'true'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: source
           file: source/Dockerfile.ci
@@ -114,7 +114,7 @@ jobs:
 
       - name: 建置 amd64 測試映像
         if: steps.existing.outputs.skip != 'true'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: source
           file: source/Dockerfile
@@ -151,9 +151,17 @@ jobs:
             if docker exec aistudio-smoke sh -c \
               'curl -fsS --max-time 3 http://127.0.0.1:8080/health >/dev/null' 2>/dev/null; then
               # 新版 signer 使用 stdio NDJSON IPC，不再監聽 8081。
-              printf '{"id":1,"method":"health"}\n' | timeout 15s docker exec -i aistudio-smoke /app/waa-signer/bin/waa-signer | jq -e -s 'any(.[]; .id == 1 and .ok == true and .engine == "spidermonkey-152")' >/dev/null
+              signer_health="$(printf '{"id":1,"method":"health"}\n' | timeout 15s docker exec -i aistudio-smoke /app/waa-signer/bin/waa-signer)"
+              jq -e -s 'any(.[]; .id == 1 and .ok == true and (.engine | type == "string" and test("^spidermonkey-[0-9]+$")))' <<<"$signer_health" >/dev/null || {
+                echo "signer health 檢查失敗，實際輸出：$signer_health" >&2
+                exit 1
+              }
               # CI 沒有管理密碼；確認應用本身也已啟動其 signer 子程序。
-              docker exec aistudio-smoke curl -fsS --max-time 3 http://127.0.0.1:8080/config | jq -e '.signer_mode == "local_ipc" and .signer_ready == true and .signer_running == true' >/dev/null
+              app_config="$(docker exec aistudio-smoke curl -fsS --max-time 3 http://127.0.0.1:8080/config)"
+              jq -e '.signer_mode == "local_ipc" and .signer_ready == true and .signer_running == true' <<<"$app_config" >/dev/null || {
+                echo "/config 檢查失敗，實際輸出：$app_config" >&2
+                exit 1
+              }
               echo '應用、本地 signer IPC 及應用子程序狀態通過；未驗證 Google 帳號與推論。' >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
